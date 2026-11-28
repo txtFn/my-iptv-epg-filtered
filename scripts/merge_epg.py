@@ -134,7 +134,12 @@ def init_db(db):
     ''')
 
 
+class GuideTooLarge(ValueError):
+    pass
+
+
 def write_guide(db, path):
+    db.execute('DROP TABLE IF EXISTS temp.selected')
     # Use only the highest-ranked available feed per channel with programme data.
     db.execute('''CREATE TEMP TABLE selected AS SELECT p.cid, MAX(p.rank) AS rank FROM programmes p JOIN channels c USING(cid,rank) GROUP BY p.cid''')
     db.execute('CREATE UNIQUE INDEX selected_id ON selected(cid)')
@@ -149,7 +154,7 @@ def write_guide(db, path):
                 nonlocal size
                 size += len(chunk)
                 if size > MAX_BYTES:
-                    raise ValueError('Uncompressed guide exceeds configured size limit; reduce GUIDE_HOURS or review MAX_XML_MIB')
+                    raise GuideTooLarge('Uncompressed guide exceeds configured size limit')
                 f.write(chunk)
             emit(b'<?xml version="1.0" encoding="UTF-8"?>\n<tv>\n')
             for (xml,) in db.execute('SELECT c.xml FROM channels c JOIN selected s USING(cid,rank) ORDER BY c.cid'):
@@ -198,9 +203,41 @@ def main():
                 print(f'[{i}/{len(urls)}] FAILED {url}: {type(exc).__name__}', flush=True)
         if len(failures) * 100 > len(urls) * MAX_FAILURE_PERCENT:
             raise RuntimeError(f'Too many failed sources: {len(failures)}/{len(urls)}; refusing to publish')
-        stats = write_guide(db, out / 'guide-filtered.xml.gz')
+        effective_hours = HOURS
+
+        while True:
+            print(f'Building {effective_hours}-hour guide', flush=True)
+
+            try:
+                stats = write_guide(
+                    db, out / 'guide-filtered.xml.gz'
+                )
+                break
+
+            except GuideTooLarge:
+                if effective_hours <= 6:
+                    raise
+
+                effective_hours = max(6, effective_hours // 2)
+
+                print(
+                    f'Size limit reached. Retrying with '
+                    f'{effective_hours} hours.',
+                    flush=True
+                )
+
+                db.execute(
+                    'DELETE FROM programmes WHERE start >= ?',
+                    (now + effective_hours * 3600,)
+                )
+                db.commit()
+
+        print(
+            f'Guide successfully built: {effective_hours} hours',
+            flush=True
+        )
         db.close()
-    stats.update(playlist_ids=len(ids), sources=len(urls), failed_sources=failures, guide_hours=HOURS, generated_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+    stats.update(playlist_ids=len(ids), sources=len(urls), failed_sources=failures, guide_hours=effective_hours, generated_utc=dt.datetime.now(dt.timezone.utc).isoformat())
     (out / 'report.json').write_text(json.dumps(stats, indent=2) + '\n')
     (out / 'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Filtered XMLTV</title><h1>Filtered XMLTV</h1><p><a href="guide-filtered.xml.gz">Download guide</a> · <a href="report.json">Build report</a></p>\n')
     print(json.dumps(stats, indent=2), flush=True)
